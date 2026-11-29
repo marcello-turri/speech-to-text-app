@@ -23,7 +23,7 @@
           <input id="files" type="file" accept=".mp3,.wav,.m4a,.aac,.ogg,.opus,.flac,.webm,.mp4" multiple>
           <span class="upload-icon" aria-hidden="true">＋</span>
           <strong>Aggiungi registrazioni</strong>
-          <small>MP3, WAV, M4A e altri formati · max 250 MB per file</small>
+          <small>MP3, WAV, M4A e altri formati · suddivisione automatica</small>
         </label>
         <ol id="queue" class="queue" aria-label="Ordine delle registrazioni"></ol>
       </section>
@@ -37,7 +37,7 @@
         <form id="workflow">
           <button type="submit" id="start" disabled>Trascrivi e scarica</button>
         </form>
-        <button type="button" class="secondary" id="download" hidden>Scarica di nuovo</button>
+        <button type="button" class="secondary" id="download" hidden>Scarica documento</button>
         <div id="progress" hidden>
           <progress id="bar" value="0" max="1" aria-label="Audio completati"></progress>
         </div>

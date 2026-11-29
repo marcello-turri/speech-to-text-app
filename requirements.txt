@@ -5,5 +5,6 @@ python-multipart>=0.0.22,<1
 faster-whisper>=1.2,<2
 # PyAV 19 removed the metadata_errors argument used by faster-whisper 1.2.
 av>=15,<17
+numpy>=1.26,<3
 reportlab>=4.4,<5
 python-docx>=1.2,<2

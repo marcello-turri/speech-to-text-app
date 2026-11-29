@@ -21,7 +21,9 @@ Apri <http://127.0.0.1:8000>. Il primo audio avvia il download dei pesi di Whisp
 
 Il modello predefinito è `small` (multilingue, quantizzato a 8 bit). Imposta la variabile d'ambiente `WHISPER_MODEL` a `medium` per provare un modello più grande, con maggiore uso di memoria e tempi di calcolo più lunghi.
 
-Sono supportati fino a 30 file, ciascuno fino a 250 MB, in MP3, WAV, M4A, AAC, OGG, OPUS, FLAC, WebM e MP4.
+Sono supportati MP3, WAV, M4A, AAC, OGG, OPUS, FLAC, WebM e MP4. Puoi aggiungere più registrazioni alla coda e riordinarle. Dopo ogni audio è disponibile un documento parziale che include tutti gli audio completati. Alla fine Nota scarica il documento unico. Se una richiesta fallisce, riprovare nella stessa scheda riutilizza le trascrizioni già completate.
+
+Il server decodifica gli audio progressivamente e li trascrive in segmenti di massimo 30 minuti, uniti sotto il nome del file originale. Se il file supera 250 MiB o il server rifiuta l'upload per dimensione, Nota prova a decodificarlo nel browser e a inviarlo in parti WAV di massimo 15 minuti. Per questo percorso il dispositivo deve avere memoria sufficiente e il browser deve supportare il codec del file.
 
 ## Cloud Run
 
@@ -45,8 +47,8 @@ gcloud run services proxy nota --project=PROJECT_ID --region=europe-west8 --port
 Apri <http://127.0.0.1:8080> dal computer che esegue il proxy, oppure usa
 **Anteprima web** sulla porta 8080 in Cloud Shell. Il servizio è privato e il
 proxy usa l'account Google Cloud attivo, che deve avere il permesso di invocarlo.
-Il timeout è di 60 minuti per richiesta. Se una singola registrazione richiede
-più tempo, suddividila e carica le parti nell'ordine desiderato.
+Il timeout è di 60 minuti per richiesta. Gli audio inviati interi vengono
+suddivisi durante la decodifica, all’interno della stessa richiesta.
 
 Cloud Run fattura il tempo di elaborazione. Anche le build e le immagini
 conservate in Artifact Registry possono generare costi.

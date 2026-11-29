@@ -4,9 +4,11 @@ from functools import cache
 from io import BytesIO
 from pathlib import Path
 from threading import Lock
-from typing import Annotated, Literal
+from typing import Annotated, BinaryIO, Iterator, Literal
 from xml.sax.saxutils import escape
 
+import av
+import numpy as np
 from docx import Document
 from fastapi import FastAPI, HTTPException, UploadFile
 from fastapi.responses import FileResponse, Response
@@ -19,7 +21,8 @@ from reportlab.platypus import Paragraph, SimpleDocTemplate
 STATIC = Path(__file__).resolve().parent / "static"
 AUDIO_EXTENSIONS = {".mp3", ".wav", ".m4a", ".aac", ".ogg", ".opus", ".flac", ".webm", ".mp4"}
 MAX_AUDIO_BYTES = 250 * 1024 * 1024
-MAX_FILES = 30
+SAMPLE_RATE = 16_000
+CHUNK_SAMPLES = 30 * 60 * SAMPLE_RATE
 model_lock = Lock()
 app = FastAPI(docs_url=None, redoc_url=None)
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
@@ -27,12 +30,12 @@ app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
 class Recording(BaseModel):
     name: str = Field(min_length=1, max_length=512)
-    text: str = Field(min_length=1, max_length=1_000_000)
+    text: str = Field(min_length=1)
 
 
 class ExportRequest(BaseModel):
     format: Literal["pdf", "docx"]
-    recordings: Annotated[list[Recording], Field(min_length=1, max_length=MAX_FILES)]
+    recordings: Annotated[list[Recording], Field(min_length=1)]
 
 
 @app.get("/")
@@ -52,31 +55,52 @@ def get_model():
     )
 
 
-def transcribe_audio(audio):
+def audio_chunks(audio: BinaryIO) -> Iterator[np.ndarray]:
+    # Decode incrementally so long recordings do not become one large waveform.
+    with av.open(audio, mode="r") as container:
+        if not container.streams.audio:
+            raise ValueError("Il file non contiene una traccia audio.")
+        resampler = av.AudioResampler(format="flt", layout="mono", rate=SAMPLE_RATE)
+        fifo = av.AudioFifo()
+
+        for frame in container.decode(audio=0):
+            frame.pts = None
+            for converted in resampler.resample(frame):
+                fifo.write(converted)
+                while fifo.samples >= CHUNK_SAMPLES:
+                    yield fifo.read(CHUNK_SAMPLES).to_ndarray().ravel()
+
+        for converted in resampler.resample(None):
+            fifo.write(converted)
+        while fifo.samples:
+            yield fifo.read(min(fifo.samples, CHUNK_SAMPLES)).to_ndarray().ravel()
+
+
+def transcribe_audio(audio: BinaryIO) -> str:
+    phrases = []
     with model_lock:
-        segments, _ = get_model().transcribe(audio, language="it", task="transcribe", vad_filter=True)
-        chunks = []
-        for segment in segments:
-            phrase = segment.text.strip()
-            if phrase:
-                chunks.append(phrase)
-        return "\n".join(chunks)
+        for chunk in audio_chunks(audio):
+            segments, _ = get_model().transcribe(
+                chunk, language="it", task="transcribe", vad_filter=True
+            )
+            phrases.extend(phrase for segment in segments if (phrase := segment.text.strip()))
+    return "\n".join(phrases)
 
 
 @app.post("/api/transcribe")
-def transcribe(file: UploadFile):
+def transcribe(file: UploadFile, allow_silence: bool = False):
     if Path(file.filename or "").suffix.lower() not in AUDIO_EXTENSIONS:
         raise HTTPException(415, "Formato audio non supportato.")
     if not file.size:
         raise HTTPException(422, "Il file audio è vuoto.")
     if file.size > MAX_AUDIO_BYTES:
-        raise HTTPException(413, "Il file supera il limite di 250 MB.")
+        raise HTTPException(413, "La richiesta supera il limite di 250 MiB.")
     try:
         text = transcribe_audio(file.file)
     except Exception as exc:
         logging.exception("Errore durante la trascrizione")
         raise HTTPException(422, "Trascrizione non riuscita. Verifica il file audio e riprova.") from exc
-    if not text:
+    if not text and not allow_silence:
         raise HTTPException(422, "Non è stato rilevato parlato in questo audio.")
     return {"text": text}
 

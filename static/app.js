@@ -10,6 +10,10 @@ const status = document.querySelector('#status');
 const error = document.querySelector('#error');
 const formats = Array.from(document.querySelectorAll('[name="format"]'));
 const recordings = [];
+const MAX_UPLOAD_BYTES = 250 * 1024 * 1024;
+const SAMPLE_RATE = 16_000;
+// Keep each browser-generated WAV below the HTTP/1 request size limit.
+const CHUNK_SAMPLES = 15 * 60 * SAMPLE_RATE;
 let running = false;
 let lastDocument;
 
@@ -21,9 +25,14 @@ function clearResult() {
 }
 
 function render() {
-  files.disabled = running || recordings.length >= 30;
+  files.disabled = running;
   start.disabled = running || recordings.length === 0;
-  download.hidden = !lastDocument || running;
+  download.hidden = !lastDocument;
+  if (lastDocument) {
+    download.textContent = lastDocument.count === recordings.length
+      ? 'Scarica documento'
+      : `Scarica parziale (${lastDocument.count}/${recordings.length})`;
+  }
   formats.forEach(input => { input.disabled = running; });
   queue.replaceChildren();
 
@@ -70,14 +79,10 @@ function addFiles(selection) {
   const issues = [];
   let added = false;
   for (const file of selection) {
-    if (recordings.length === 30) {
-      issues.push('Puoi aggiungere al massimo 30 registrazioni.');
-      break;
-    }
     if (!/\.(mp3|wav|m4a|aac|ogg|opus|flac|webm|mp4)$/i.test(file.name)) {
       issues.push(file.name + ' · formato non supportato.');
-    } else if (!file.size || file.size > 250 * 1024 * 1024) {
-      issues.push(file.name + ' · il file deve contenere audio e pesare al massimo 250 MB.');
+    } else if (!file.size) {
+      issues.push(file.name + ' · il file è vuoto.');
     } else {
       recordings.push({ file, state: 'In attesa' });
       added = true;
@@ -111,16 +116,108 @@ async function post(url, options) {
   const response = await fetch(url, { method: 'POST', ...options });
   if (!response.ok) {
     const body = await response.json().catch(() => ({}));
-    throw new Error(typeof body.detail === 'string' ? body.detail : 'Richiesta non riuscita. Riprova.');
+    const failure = new Error(typeof body.detail === 'string'
+      ? body.detail
+      : `Richiesta non riuscita (HTTP ${response.status}). Riprova.`);
+    failure.status = response.status;
+    throw failure;
   }
   return response;
+}
+
+async function transcribe(file, allowSilence = false) {
+  const data = new FormData();
+  data.append('file', file);
+  const url = allowSilence ? '/api/transcribe?allow_silence=true' : '/api/transcribe';
+  const response = await post(url, { body: data });
+  const { text } = await response.json();
+  return text;
+}
+
+function encodeWavPart(audio, startSample, endSample) {
+  const length = endSample - startSample;
+  const buffer = new ArrayBuffer(44 + length * 2);
+  const view = new DataView(buffer);
+  // PCM mono, 16 bit, little-endian.
+  view.setUint32(0, 0x52494646); // RIFF
+  view.setUint32(4, buffer.byteLength - 8, true);
+  view.setUint32(8, 0x57415645); // WAVE
+  view.setUint32(12, 0x666d7420); // fmt
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, SAMPLE_RATE, true);
+  view.setUint32(28, SAMPLE_RATE * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  view.setUint32(36, 0x64617461); // data
+  view.setUint32(40, length * 2, true);
+
+  const channels = Array.from({ length: audio.numberOfChannels },
+    (_, channel) => audio.getChannelData(channel));
+  for (let sample = 0; sample < length; sample++) {
+    let sum = 0;
+    for (const channel of channels) sum += channel[startSample + sample];
+    const value = Math.max(-1, Math.min(1, sum / channels.length));
+    view.setInt16(44 + sample * 2, value * 32767, true);
+  }
+  return new File([buffer], 'parte.wav', { type: 'audio/wav' });
+}
+
+async function transcribeRecording(recording) {
+  if (!recording.parts && recording.file.size <= MAX_UPLOAD_BYTES) {
+    try {
+      return await transcribe(recording.file);
+    } catch (failure) {
+      if (failure.status !== 413) throw failure;
+    }
+  }
+
+  recording.state = 'Suddivisione nel browser';
+  render();
+  let audio;
+  try {
+    const decoder = new OfflineAudioContext(1, 1, SAMPLE_RATE);
+    audio = await decoder.decodeAudioData(await recording.file.arrayBuffer());
+  } catch {
+    throw new Error('Il browser non riesce a suddividere questo file. Prova a convertirlo in MP3 o a ridurne le dimensioni.');
+  }
+
+  recording.parts ??= [];
+  const total = Math.ceil(audio.length / CHUNK_SAMPLES);
+  for (let part = recording.parts.length; part < total; part++) {
+    recording.state = `Trascrizione parte ${part + 1} di ${total}`;
+    render();
+    const startSample = part * CHUNK_SAMPLES;
+    const endSample = Math.min(startSample + CHUNK_SAMPLES, audio.length);
+    const file = encodeWavPart(audio, startSample, endSample);
+    recording.parts.push(await transcribe(file, true));
+  }
+
+  const text = recording.parts.filter(Boolean).join('\n');
+  delete recording.parts;
+  if (!text) throw new Error('Non è stato rilevato parlato in questo audio.');
+  return text;
+}
+
+async function prepareDocument(format, count) {
+  if (lastDocument?.format === format && lastDocument.count === count) return;
+  const response = await post('/api/export', {
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      format,
+      recordings: recordings.slice(0, count).map(({ file, text }) => ({ name: file.name, text })),
+    }),
+  });
+  lastDocument = { blob: await response.blob(), format, count };
 }
 
 function saveDocument() {
   const url = URL.createObjectURL(lastDocument.blob);
   const link = document.createElement('a');
   link.href = url;
-  link.download = 'trascrizione-lezioni.' + lastDocument.format;
+  const partial = lastDocument.count === recordings.length ? '' : `-parziale-${lastDocument.count}`;
+  link.download = `trascrizione-lezioni${partial}.${lastDocument.format}`;
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 30_000);
 }
@@ -130,7 +227,7 @@ form.addEventListener('submit', async event => {
   event.preventDefault();
   if (running || !recordings.length) return;
   const format = new FormData(form).get('format');
-  clearResult();
+  error.textContent = '';
   running = true;
   progress.hidden = false;
   bar.max = recordings.length;
@@ -141,27 +238,22 @@ form.addEventListener('submit', async event => {
       if (!recording.text) {
         active = recording;
         recording.state = 'Trascrizione in corso';
-        status.textContent = 'Elaborazione audio ' + (index + 1) + ' di ' + recordings.length + '. Al primo utilizzo Whisper scarica il modello.';
+        status.textContent = `Elaborazione audio ${index + 1} di ${recordings.length}. Tieni aperta questa scheda.`;
         render();
-        const data = new FormData();
-        data.append('file', recording.file);
-        const response = await post('/api/transcribe', { body: data });
-        ({ text: recording.text } = await response.json());
+        recording.text = await transcribeRecording(recording);
         recording.state = 'Trascritto';
         active = undefined;
       }
-      bar.value = index + 1;
+      const completed = index + 1;
+      if (!lastDocument || lastDocument.count < completed) {
+        status.textContent = completed === recordings.length
+          ? 'Preparazione del documento finale…'
+          : `Preparazione del documento con ${completed} audio…`;
+        await prepareDocument(format, completed);
+      }
+      bar.value = completed;
       render();
     }
-    status.textContent = 'Preparazione del documento…';
-    const response = await post('/api/export', {
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        format,
-        recordings: recordings.map(({ file, text }) => ({ name: file.name, text })),
-      }),
-    });
-    lastDocument = { blob: await response.blob(), format };
     saveDocument();
     status.textContent = 'Documento pronto · ' + recordings.length + (recordings.length === 1 ? ' audio trascritto.' : ' audio trascritti.');
   } catch (failure) {
