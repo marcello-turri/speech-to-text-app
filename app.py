@@ -5,7 +5,7 @@ from contextlib import closing
 from functools import cache
 from io import BytesIO
 from pathlib import Path
-from re import fullmatch
+from re import fullmatch, split
 from threading import Lock
 from time import monotonic
 from traceback import extract_tb
@@ -16,12 +16,13 @@ from xml.sax.saxutils import escape
 import av
 import numpy as np
 from docx import Document
+from docx.shared import Pt
 from fastapi import FastAPI, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from reportlab.lib.pagesizes import A4
-from reportlab.lib.styles import getSampleStyleSheet
+from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.platypus import Paragraph, SimpleDocTemplate
 from starlette.datastructures import Headers
 
@@ -304,6 +305,20 @@ def transcribe(request: Request, file: UploadFile, allow_silence: bool = False, 
                 return event
 
 
+def transcript_paragraphs(text: str) -> Iterator[str]:
+    """Flow transcription fragments together while preserving explicit paragraph breaks."""
+    for block in split(r"\r?\n[^\S\n]*\r?\n", text):
+        paragraph = []
+        for word in block.split():
+            paragraph.append(word)
+            sentence_end = word.rstrip("\"'”’»)]").endswith((".", "!", "?", "…"))
+            if len(paragraph) >= 140 or (len(paragraph) >= 75 and sentence_end):
+                yield " ".join(paragraph)
+                paragraph.clear()
+        if paragraph:
+            yield " ".join(paragraph)
+
+
 @app.post("/api/export")
 def export(request: ExportRequest):
     output = BytesIO()
@@ -311,20 +326,26 @@ def export(request: ExportRequest):
 
     if request.format == "docx":
         document = Document()
+        body_style = document.styles["Normal"].paragraph_format
+        body_style.line_spacing = 1.25
+        body_style.space_after = Pt(8)
         document.add_heading(title, 0)
         for number, recording in enumerate(request.recordings, 1):
             document.add_heading(f"{number}. {recording.name}", level=1)
-            for line in recording.text.splitlines():
-                document.add_paragraph(line)
+            for paragraph in transcript_paragraphs(recording.text):
+                document.add_paragraph(paragraph)
         document.save(output)
         media_type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
     else:
         styles = getSampleStyleSheet()
+        body_style = ParagraphStyle(
+            "TranscriptBody", parent=styles["BodyText"], fontSize=11, leading=16, spaceAfter=8
+        )
         sections = [Paragraph(title, styles["Title"])]
         for number, recording in enumerate(request.recordings, 1):
             sections.append(Paragraph(escape(f"{number}. {recording.name}"), styles["Heading2"]))
-            for line in recording.text.splitlines():
-                sections.append(Paragraph(escape(line), styles["BodyText"]))
+            for paragraph in transcript_paragraphs(recording.text):
+                sections.append(Paragraph(escape(paragraph), body_style))
         SimpleDocTemplate(output, title=title, pagesize=A4).build(sections)
         media_type = "application/pdf"
 
