@@ -87,7 +87,10 @@ button:disabled { cursor: default; opacity: .52; }
 #start, .secondary { width: 100%; padding: 11px; background: var(--accent); color: white; }
 #start:hover:not(:disabled) { background: #4a319e; }
 .secondary { margin-top: 9px; color: var(--accent); background: var(--tint); }
-progress { width: 100%; margin-top: 13px; }
+#progress { margin-top: 15px; }
+#progress label { display: block; color: var(--muted); font-size: .875rem; }
+#audio-progress { margin-top: 10px; }
+progress { display: block; width: 100%; margin-top: 4px; }
 #status, #error { margin: 10px 0 0; font-size: .9rem; line-height: 1.5; }
 #error { color: #a51e39; }
 #status:empty, #error:empty { display: none; }

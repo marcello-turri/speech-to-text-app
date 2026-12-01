@@ -39,7 +39,12 @@
         </form>
         <button type="button" class="secondary" id="download" hidden>Scarica documento</button>
         <div id="progress" hidden>
-          <progress id="bar" value="0" max="1" aria-label="Audio completati"></progress>
+          <label for="bar" id="queue-progress-label">Audio completati</label>
+          <progress id="bar" value="0" max="1"></progress>
+          <div id="audio-progress" hidden>
+            <label id="audio-progress-label" for="audio-bar">Preparazione audio</label>
+            <progress id="audio-bar" max="100"></progress>
+          </div>
         </div>
         <p id="status" role="status" aria-live="polite"></p>
         <p id="error" role="alert"></p>

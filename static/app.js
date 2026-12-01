@@ -6,6 +6,10 @@ const start = document.querySelector('#start');
 const download = document.querySelector('#download');
 const progress = document.querySelector('#progress');
 const bar = document.querySelector('#bar');
+const queueProgressLabel = document.querySelector('#queue-progress-label');
+const audioProgress = document.querySelector('#audio-progress');
+const audioBar = document.querySelector('#audio-bar');
+const audioProgressLabel = document.querySelector('#audio-progress-label');
 const status = document.querySelector('#status');
 const error = document.querySelector('#error');
 const formats = Array.from(document.querySelectorAll('[name="format"]'));
@@ -20,6 +24,7 @@ let lastDocument;
 function clearResult() {
   lastDocument = undefined;
   progress.hidden = true;
+  audioProgress.hidden = true;
   status.textContent = '';
   error.textContent = '';
 }
@@ -112,26 +117,108 @@ formats.forEach(input => input.addEventListener('change', () => {
   render();
 }));
 
-async function post(url, options) {
-  const response = await fetch(url, { method: 'POST', ...options });
+function requestFailure(message, reference, status) {
+  const failure = new Error(`${message} Riferimento: ${reference}.`);
+  failure.status = status;
+  return failure;
+}
+
+async function post(url, options, expectedType) {
+  const reference = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+    byte => byte.toString(16).padStart(2, '0')).join('');
+  const headers = { ...options.headers, 'X-Nota-Request-Id': reference };
+  let response;
+  try {
+    response = await fetch(url, { method: 'POST', ...options, headers });
+  } catch {
+    throw requestFailure('Connessione interrotta o sessione scaduta. Verifica la connessione e l’accesso a Nota.', reference);
+  }
+
+  const responseReference = response.headers.get('X-Nota-Request-Id');
+  const id = /^[a-f0-9]{32}$/.test(responseReference ?? '') ? responseReference : reference;
   if (!response.ok) {
     const body = await response.json().catch(() => ({}));
-    const failure = new Error(typeof body.detail === 'string'
-      ? body.detail
-      : `Richiesta non riuscita (HTTP ${response.status}). Riprova.`);
-    failure.status = response.status;
-    throw failure;
+    let message = 'Richiesta non riuscita. Riprova.';
+    if (response.status === 504) {
+      message = 'Il server ha superato il tempo massimo per questa richiesta.';
+    } else if (response.status === 401 || response.status === 403) {
+      message = 'Accesso non autorizzato o sessione scaduta. Riapri Nota in un’altra scheda e accedi.';
+    } else if (typeof body?.detail === 'string') {
+      message = body.detail;
+    } else if (response.status === 503) {
+      message = 'Il servizio è temporaneamente indisponibile.';
+    }
+    throw requestFailure(`HTTP ${response.status} · ${message}`, id, response.status);
+  }
+  if (!response.headers.get('Content-Type')?.startsWith(expectedType)) {
+    throw requestFailure('Risposta inattesa. Verifica che la sessione Google di Nota sia ancora attiva.', id, response.status);
   }
   return response;
 }
 
-async function transcribe(file, allowSilence = false) {
+const phaseLabels = {
+  waiting: 'In attesa del modello',
+  decoding: 'Lettura audio',
+  model: 'Preparazione del modello',
+  transcribing: 'Trascrizione in corso',
+};
+
+function updateAudioProgress(label, percent) {
+  audioProgress.hidden = false;
+  audioProgressLabel.textContent = Number.isFinite(percent) ? `${label} · ${percent}%` : label;
+  if (Number.isFinite(percent)) {
+    audioBar.value = percent;
+  } else {
+    audioBar.removeAttribute('value');
+  }
+}
+
+async function transcribe(file, allowSilence = false, onProgress) {
   const data = new FormData();
   data.append('file', file);
-  const url = allowSilence ? '/api/transcribe?allow_silence=true' : '/api/transcribe';
-  const response = await post(url, { body: data });
-  const { text } = await response.json();
-  return text;
+  const url = '/api/transcribe?stream=true' + (allowSilence ? '&allow_silence=true' : '');
+  onProgress('Caricamento audio');
+  const response = await post(url, { body: data }, 'application/x-ndjson');
+  const id = response.headers.get('X-Nota-Request-Id') ?? 'non disponibile';
+  if (!response.body) throw requestFailure('Il server non ha inviato la trascrizione.', id);
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let percent;
+  let transcript;
+  try {
+    let done;
+    do {
+      const result = await reader.read();
+      done = result.done;
+      buffer += decoder.decode(result.value, { stream: !done });
+      const lines = buffer.split('\n');
+      buffer = done ? '' : lines.pop();
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        const event = JSON.parse(line);
+        if (typeof event.error === 'string') {
+          throw requestFailure(`HTTP ${event.status} · ${event.error}`, id, event.status);
+        }
+        if (typeof event.text === 'string') transcript = event.text;
+        if (phaseLabels[event.phase]) {
+          if (Number.isFinite(event.percent)) percent = event.percent;
+          onProgress(phaseLabels[event.phase], percent);
+        }
+      }
+    } while (!done);
+  } catch (failure) {
+    if (failure.status) throw failure;
+    throw requestFailure('La trascrizione si è interrotta. Riprova.', id);
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+  if (typeof transcript !== 'string') {
+    throw requestFailure('La trascrizione si è interrotta prima del completamento.', id);
+  }
+  return transcript;
 }
 
 function encodeWavPart(audio, startSample, endSample) {
@@ -167,13 +254,14 @@ function encodeWavPart(audio, startSample, endSample) {
 async function transcribeRecording(recording) {
   if (!recording.parts && recording.file.size <= MAX_UPLOAD_BYTES) {
     try {
-      return await transcribe(recording.file);
+      return await transcribe(recording.file, false, updateAudioProgress);
     } catch (failure) {
       if (failure.status !== 413) throw failure;
     }
   }
 
   recording.state = 'Suddivisione nel browser';
+  updateAudioProgress(recording.state);
   render();
   let audio;
   try {
@@ -191,7 +279,12 @@ async function transcribeRecording(recording) {
     const startSample = part * CHUNK_SAMPLES;
     const endSample = Math.min(startSample + CHUNK_SAMPLES, audio.length);
     const file = encodeWavPart(audio, startSample, endSample);
-    recording.parts.push(await transcribe(file, true));
+    const partLabel = `Parte ${part + 1} di ${total}`;
+    const text = await transcribe(file, true, (label, percent) => {
+      const processed = startSample + (endSample - startSample) * (percent ?? 0) / 100;
+      updateAudioProgress(`${partLabel} · ${label}`, Math.floor(100 * processed / audio.length));
+    });
+    recording.parts.push(text);
   }
 
   const text = recording.parts.filter(Boolean).join('\n');
@@ -208,7 +301,9 @@ async function prepareDocument(format, count) {
       format,
       recordings: recordings.slice(0, count).map(({ file, text }) => ({ name: file.name, text })),
     }),
-  });
+  }, format === 'pdf'
+    ? 'application/pdf'
+    : 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
   lastDocument = { blob: await response.blob(), format, count };
 }
 
@@ -232,6 +327,7 @@ form.addEventListener('submit', async event => {
   progress.hidden = false;
   bar.max = recordings.length;
   bar.value = 0;
+  queueProgressLabel.textContent = `Audio completati · 0/${recordings.length}`;
   let active;
   try {
     for (const [index, recording] of recordings.entries()) {
@@ -242,6 +338,7 @@ form.addEventListener('submit', async event => {
         render();
         recording.text = await transcribeRecording(recording);
         recording.state = 'Trascritto';
+        updateAudioProgress('Audio trascritto', 100);
         active = undefined;
       }
       const completed = index + 1;
@@ -252,12 +349,16 @@ form.addEventListener('submit', async event => {
         await prepareDocument(format, completed);
       }
       bar.value = completed;
+      queueProgressLabel.textContent = `Audio completati · ${completed}/${recordings.length}`;
       render();
     }
     saveDocument();
     status.textContent = 'Documento pronto · ' + recordings.length + (recordings.length === 1 ? ' audio trascritto.' : ' audio trascritti.');
   } catch (failure) {
-    if (active) active.state = 'Da riprovare';
+    if (active) {
+      active.state = 'Da riprovare';
+      audioProgress.hidden = true;
+    }
     error.textContent = (active ? active.file.name + ' · ' : '') + failure.message;
     status.textContent = '';
   } finally {

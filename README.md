@@ -52,3 +52,18 @@ suddivisi durante la decodifica, all’interno della stessa richiesta.
 
 Cloud Run fattura il tempo di elaborazione. Anche le build e le immagini
 conservate in Artifact Registry possono generare costi.
+
+### Diagnosi di una trascrizione
+
+Quando Nota mostra un riferimento, cercalo in Esplora log con
+`jsonPayload.request_id="RIFERIMENTO"`. Per trovare anche il log HTTP nativo
+di Cloud Run, usa l'orario e, se presente, il valore di `jsonPayload.trace_id`
+come ultimo componente del campo `trace` nei log delle richieste.
+
+`request_started` indica che la richiesta è arrivata all'app.
+`request_body_received` indica che l'upload è completo. Gli eventi
+`model_lock_wait`, `model_ready`, `audio_decode_started` e
+`segment_started` / `segment_finished` mostrano dove è arrivata
+l'elaborazione. `request_error` riporta il tipo di eccezione e la fase.
+Un timeout o l'arresto del container può lasciare come ultima voce l'inizio
+di una fase. Nessun evento contiene nomi dei file, audio o trascrizioni.
