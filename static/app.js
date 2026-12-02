@@ -17,7 +17,8 @@ const recordings = [];
 const MAX_UPLOAD_BYTES = 250 * 1024 * 1024;
 const SAMPLE_RATE = 16_000;
 // Keep each browser-generated WAV below the HTTP/1 request size limit.
-const CHUNK_SAMPLES = 15 * 60 * SAMPLE_RATE;
+const CHUNK_SECONDS = 5 * 60;
+const CHUNK_SAMPLES = CHUNK_SECONDS * SAMPLE_RATE;
 let running = false;
 let lastDocument;
 
@@ -117,9 +118,10 @@ formats.forEach(input => input.addEventListener('change', () => {
   render();
 }));
 
-function requestFailure(message, reference, status) {
+function requestFailure(message, reference, status, interrupted = false) {
   const failure = new Error(`${message} Riferimento: ${reference}.`);
   failure.status = status;
+  failure.interrupted = interrupted;
   return failure;
 }
 
@@ -131,7 +133,7 @@ async function post(url, options, expectedType) {
   try {
     response = await fetch(url, { method: 'POST', ...options, headers });
   } catch {
-    throw requestFailure('Connessione interrotta o sessione scaduta. Verifica la connessione e l’accesso a Nota.', reference);
+    throw requestFailure('Connessione interrotta o sessione scaduta. Verifica la connessione e l’accesso a Nota.', reference, undefined, true);
   }
 
   const responseReference = response.headers.get('X-Nota-Request-Id');
@@ -180,13 +182,12 @@ async function transcribe(file, allowSilence = false, onProgress) {
   onProgress('Caricamento audio');
   const response = await post(url, { body: data }, 'application/x-ndjson');
   const id = response.headers.get('X-Nota-Request-Id') ?? 'non disponibile';
-  if (!response.body) throw requestFailure('Il server non ha inviato la trascrizione.', id);
+  if (!response.body) throw requestFailure('Il server non ha inviato la trascrizione.', id, undefined, true);
 
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
   let percent;
-  let transcript;
   try {
     let done;
     do {
@@ -201,7 +202,7 @@ async function transcribe(file, allowSilence = false, onProgress) {
         if (typeof event.error === 'string') {
           throw requestFailure(`HTTP ${event.status} · ${event.error}`, id, event.status);
         }
-        if (typeof event.text === 'string') transcript = event.text;
+        if (typeof event.text === 'string') return event.text;
         if (phaseLabels[event.phase]) {
           if (Number.isFinite(event.percent)) percent = event.percent;
           onProgress(phaseLabels[event.phase], percent);
@@ -210,15 +211,48 @@ async function transcribe(file, allowSilence = false, onProgress) {
     } while (!done);
   } catch (failure) {
     if (failure.status) throw failure;
-    throw requestFailure('La trascrizione si è interrotta. Riprova.', id);
+    throw requestFailure('La risposta in streaming si è interrotta.', id, undefined, true);
   } finally {
-    await reader.cancel().catch(() => {});
+    void reader.cancel().catch(() => {});
     reader.releaseLock();
   }
-  if (typeof transcript !== 'string') {
-    throw requestFailure('La trascrizione si è interrotta prima del completamento.', id);
+  throw requestFailure('La risposta si è chiusa prima di consegnare la trascrizione.', id, undefined, true);
+}
+
+function audioDuration(file) {
+  return new Promise(resolve => {
+    const audio = document.createElement('audio');
+    const url = URL.createObjectURL(file);
+    const timer = setTimeout(() => finish(), 5_000);
+    function finish(seconds) {
+      clearTimeout(timer);
+      audio.onloadedmetadata = null;
+      audio.onerror = null;
+      audio.removeAttribute('src');
+      URL.revokeObjectURL(url);
+      resolve(seconds);
+    }
+    audio.preload = 'metadata';
+    audio.onloadedmetadata = () => finish(Number.isFinite(audio.duration) && audio.duration > 0
+      ? audio.duration
+      : undefined);
+    audio.onerror = () => finish();
+    audio.src = url;
+  });
+}
+
+async function transcribePart(file) {
+  const data = new FormData();
+  data.append('file', file);
+  const response = await post('/api/transcribe?allow_silence=true', { body: data }, 'application/json');
+  const id = response.headers.get('X-Nota-Request-Id') ?? 'non disponibile';
+  try {
+    const result = await response.json();
+    if (typeof result.text !== 'string') throw new TypeError();
+    return result.text;
+  } catch {
+    throw requestFailure('La risposta del segmento si è interrotta. Riprova per riprendere da qui.', id);
   }
-  return transcript;
 }
 
 function encodeWavPart(audio, startSample, endSample) {
@@ -252,11 +286,17 @@ function encodeWavPart(audio, startSample, endSample) {
 }
 
 async function transcribeRecording(recording) {
+  let initialFailure;
   if (!recording.parts && recording.file.size <= MAX_UPLOAD_BYTES) {
-    try {
-      return await transcribe(recording.file, false, updateAudioProgress);
-    } catch (failure) {
-      if (failure.status !== 413) throw failure;
+    updateAudioProgress('Verifica della durata');
+    const duration = await audioDuration(recording.file);
+    if (duration === undefined || duration <= CHUNK_SECONDS) {
+      try {
+        return await transcribe(recording.file, false, updateAudioProgress);
+      } catch (failure) {
+        if (!failure.interrupted && ![413, 502, 503, 504].includes(failure.status)) throw failure;
+        initialFailure = failure;
+      }
     }
   }
 
@@ -268,6 +308,10 @@ async function transcribeRecording(recording) {
     const decoder = new OfflineAudioContext(1, 1, SAMPLE_RATE);
     audio = await decoder.decodeAudioData(await recording.file.arrayBuffer());
   } catch {
+    if (!initialFailure && !recording.parts && recording.file.size <= MAX_UPLOAD_BYTES) {
+      return transcribe(recording.file, false, updateAudioProgress);
+    }
+    if (initialFailure && initialFailure.status !== 413) throw initialFailure;
     throw new Error('Il browser non riesce a suddividere questo file. Prova a convertirlo in MP3 o a ridurne le dimensioni.');
   }
 
@@ -280,11 +324,9 @@ async function transcribeRecording(recording) {
     const endSample = Math.min(startSample + CHUNK_SAMPLES, audio.length);
     const file = encodeWavPart(audio, startSample, endSample);
     const partLabel = `Parte ${part + 1} di ${total}`;
-    const text = await transcribe(file, true, (label, percent) => {
-      const processed = startSample + (endSample - startSample) * (percent ?? 0) / 100;
-      updateAudioProgress(`${partLabel} · ${label}`, Math.floor(100 * processed / audio.length));
-    });
-    recording.parts.push(text);
+    updateAudioProgress(`${partLabel} · Caricamento e trascrizione`, Math.floor(100 * startSample / audio.length));
+    recording.parts.push(await transcribePart(file));
+    updateAudioProgress(`${partLabel} · Completata`, Math.floor(100 * endSample / audio.length));
   }
 
   const text = recording.parts.filter(Boolean).join('\n');

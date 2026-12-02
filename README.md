@@ -23,7 +23,7 @@ Il modello predefinito è `small` (multilingue, quantizzato a 8 bit). Imposta la
 
 Sono supportati MP3, WAV, M4A, AAC, OGG, OPUS, FLAC, WebM e MP4. Puoi aggiungere più registrazioni alla coda e riordinarle. Dopo ogni audio è disponibile un documento parziale che include tutti gli audio completati. Alla fine Nota scarica il documento unico. Se una richiesta fallisce, riprovare nella stessa scheda riutilizza le trascrizioni già completate.
 
-Il server decodifica gli audio progressivamente e li trascrive in segmenti di massimo 30 minuti, uniti sotto il nome del file originale. Se il file supera 250 MiB o il server rifiuta l'upload per dimensione, Nota prova a decodificarlo nel browser e a inviarlo in parti WAV di massimo 15 minuti. Per questo percorso il dispositivo deve avere memoria sufficiente e il browser deve supportare il codec del file.
+Nota prova a inviare gli audio più lunghi di 5 minuti in parti WAV da massimo 5 minuti. Ogni parte ha una richiesta separata. In caso di errore, riprovare nella stessa scheda riprende dalla prima parte incompleta. La suddivisione nel browser richiede memoria sufficiente e il supporto per il codec. Quando il browser non riesce a suddividere un file entro il limite di upload, il server può decodificarlo in segmenti da massimo 30 minuti nella stessa richiesta. Il testo viene ricomposto sotto il nome originale.
 
 ## Cloud Run
 
