@@ -1,7 +1,8 @@
+import hashlib
 import json
 import logging
 import os
-from contextlib import closing
+from collections import OrderedDict
 from functools import cache
 from io import BytesIO
 from pathlib import Path
@@ -17,7 +18,7 @@ import av
 import numpy as np
 from docx import Document
 from docx.shared import Pt
-from fastapi import FastAPI, HTTPException, Request, UploadFile
+from fastapi import FastAPI, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -30,8 +31,22 @@ STATIC = Path(__file__).resolve().parent / "static"
 AUDIO_EXTENSIONS = {".mp3", ".wav", ".m4a", ".aac", ".ogg", ".opus", ".flac", ".webm", ".mp4"}
 MAX_AUDIO_BYTES = 250 * 1024 * 1024
 SAMPLE_RATE = 16_000
-CHUNK_SAMPLES = 30 * 60 * SAMPLE_RATE
+# The browser sends pieces of a couple of minutes. These limits only stop
+# requests that would make a single response slow again.
+MAX_PIECE_BYTES = 32 * 1024 * 1024
+MAX_PIECE_SECONDS = 10 * 60
+PIECE_FORMATS = {"auto": None, "adts": "aac", "mp3": "mp3", "wav": "wav"}
+# Compact copy returned by /api/convert for formats the browser cannot split.
+CONVERTED_BIT_RATE = 32_000
+VAD_WINDOW = 512
+SILENCE_PROBABILITY = 0.3
+MIN_PAUSE_SAMPLES = SAMPLE_RATE // 4
+ENERGY_FRAME = SAMPLE_RATE // 50
+RESULT_CACHE_SIZE = 16
+NO_CACHE = {"Cache-Control": "no-cache"}
 model_lock = Lock()
+results_lock = Lock()
+results: OrderedDict[str, dict] = OrderedDict()
 diagnostic_logger = logging.getLogger("nota.diagnostics")
 diagnostic_logger.setLevel(logging.INFO)
 diagnostic_logger.addHandler(logging.StreamHandler())
@@ -78,7 +93,7 @@ class DiagnosticMiddleware:
 
     async def __call__(self, scope, receive, send):
         path = scope.get("path")
-        if scope["type"] != "http" or scope["method"] != "POST" or path not in {"/api/transcribe", "/api/export"}:
+        if scope["type"] != "http" or scope["method"] != "POST" or not path.startswith("/api/"):
             await self.app(scope, receive, send)
             return
 
@@ -138,9 +153,21 @@ class InvalidAudio(ValueError):
     pass
 
 
+class PieceTooLong(ValueError):
+    pass
+
+
+class StaticAssets(StaticFiles):
+    def file_response(self, *args, **kwargs):
+        # Revalidate on every visit so a new deployment reaches open browsers at once.
+        response = super().file_response(*args, **kwargs)
+        response.headers.update(NO_CACHE)
+        return response
+
+
 app = FastAPI(docs_url=None, redoc_url=None)
 app.add_middleware(DiagnosticMiddleware)
-app.mount("/static", StaticFiles(directory=STATIC), name="static")
+app.mount("/static", StaticAssets(directory=STATIC), name="static")
 
 
 class Recording(BaseModel):
@@ -155,7 +182,7 @@ class ExportRequest(BaseModel):
 
 @app.get("/")
 def index():
-    return FileResponse(STATIC / "index.html")
+    return FileResponse(STATIC / "index.html", headers=NO_CACHE)
 
 
 @cache
@@ -170,139 +197,233 @@ def get_model():
     )
 
 
-def audio_chunks(audio: BinaryIO) -> Iterator[tuple[np.ndarray, float | None]]:
-    # Decode incrementally so long recordings do not become one large waveform.
-    with av.open(audio, mode="r") as container:
-        if not container.streams.audio:
-            raise InvalidAudio("no_audio_stream")
-        stream = container.streams.audio[0]
-        if stream.duration and stream.time_base:
-            total_seconds = float(stream.duration * stream.time_base)
-        else:
-            total_seconds = container.duration / av.time_base if container.duration else None
-        resampler = av.AudioResampler(format="flt", layout="mono", rate=SAMPLE_RATE)
-        fifo = av.AudioFifo()
+def decoded_frames(container) -> Iterator[av.AudioFrame]:
+    if not container.streams.audio:
+        raise InvalidAudio("no_audio_stream")
+    for packet in container.demux(container.streams.audio[0]):
+        try:
+            frames = packet.decode()
+        except av.error.InvalidDataError:
+            # A piece starts in the middle of a stream: its first frame may lack
+            # the data that precedes it. The browser sends that part as `skip`.
+            continue
+        yield from frames
 
-        for frame in container.decode(audio=0):
+
+def decode_piece(audio: BinaryIO, container_format: str | None, skip: float) -> np.ndarray:
+    resampler = av.AudioResampler(format="flt", layout="mono", rate=SAMPLE_RATE)
+    chunks = []
+    samples = 0
+    first_time = None
+    with av.open(audio, mode="r", format=container_format, metadata_errors="ignore") as container:
+        for frame in decoded_frames(container):
+            if first_time is None and frame.time is not None:
+                first_time = max(0.0, frame.time)
             frame.pts = None
             for converted in resampler.resample(frame):
-                fifo.write(converted)
-                while fifo.samples >= CHUNK_SAMPLES:
-                    yield fifo.read(CHUNK_SAMPLES).to_ndarray().ravel(), total_seconds
-
+                chunks.append(converted.to_ndarray().ravel())
+                samples += chunks[-1].size
+            if samples > MAX_PIECE_SECONDS * SAMPLE_RATE:
+                raise PieceTooLong
         for converted in resampler.resample(None):
-            fifo.write(converted)
-        while fifo.samples:
-            yield fifo.read(min(fifo.samples, CHUNK_SAMPLES)).to_ndarray().ravel(), total_seconds
+            chunks.append(converted.to_ndarray().ravel())
+    waveform = np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.float32)
+    # Align with the browser's timeline even if the decoder dropped a first frame.
+    return waveform[max(0, round((skip - (first_time or 0.0)) * SAMPLE_RATE)):]
 
 
-def transcription_events(audio: BinaryIO, diagnostics: RequestDiagnostics):
-    phrases = []
-    elapsed_audio = 0.0
-    last_progress = -1
-    diagnostics.log("model_lock_wait")
-    yield {"phase": "waiting"}
-    with model_lock, closing(audio_chunks(audio)) as chunks:
-        diagnostics.log("model_lock_acquired")
-        model = None
-        count = 0
-        while True:
-            diagnostics.log("audio_decode_started", segment=count + 1)
-            yield {"phase": "decoding", "segment": count + 1}
-            try:
-                chunk, total_seconds = next(chunks)
-            except StopIteration:
-                break
-            count += 1
-            if model is None:
-                cached = get_model.cache_info().currsize > 0
-                diagnostics.log("model_loading", cached=cached)
-                yield {"phase": "model"}
-                model = get_model()
-                diagnostics.log("model_ready", cached=cached)
-
-            seconds = len(chunk) / SAMPLE_RATE
-            started = monotonic()
-            diagnostics.log("segment_started", segment=count, audio_seconds=round(seconds, 3))
-            yield {"phase": "transcribing", "segment": count}
-            segments, _ = model.transcribe(chunk, language="it", task="transcribe", vad_filter=True)
-            for segment in segments:
-                phrase = segment.text.strip()
-                if phrase:
-                    phrases.append(phrase)
-                if total_seconds and total_seconds > 0:
-                    position = elapsed_audio + min(seconds, max(0, segment.end))
-                    percent = min(99, int(100 * position / total_seconds))
-                    if percent > last_progress:
-                        last_progress = percent
-                        yield {"phase": "transcribing", "segment": count, "percent": percent}
-            elapsed_audio += seconds
-            if total_seconds and total_seconds > 0:
-                last_progress = max(last_progress, min(99, int(100 * elapsed_audio / total_seconds)))
-                yield {"phase": "transcribing", "segment": count, "percent": last_progress}
-            diagnostics.log("segment_finished", segment=count, audio_seconds=round(seconds, 3),
-                            processing_ms=round((monotonic() - started) * 1000))
-            del chunk, segments
-
-    diagnostics.log("transcription_finished", segments=count, speech_detected=bool(phrases))
-    yield {"text": "\n".join(phrases)}
+def quietest_point(audio: np.ndarray, start: int, end: int) -> int:
+    start, end = max(0, start), min(len(audio), end)
+    frames = (end - start) // ENERGY_FRAME
+    if frames <= 0:
+        return min(max(start, 1), len(audio))
+    energy = np.square(audio[start:start + frames * ENERGY_FRAME].reshape(frames, ENERGY_FRAME)).mean(axis=1)
+    return start + int(np.argmin(energy)) * ENERGY_FRAME + ENERGY_FRAME // 2
 
 
-def checked_transcription(audio: BinaryIO, diagnostics: RequestDiagnostics, allow_silence: bool):
+def choose_cut(audio: np.ndarray, target: int) -> int:
+    """Return where this request stops: a pause near target, so no word is split."""
+    length = len(audio)
+    if length <= target:
+        return length
+    from faster_whisper.vad import get_vad_model
+
+    minimum = target // 2
+    probabilities = get_vad_model()(np.pad(audio, (0, -length % VAD_WINDOW))).ravel()
+    silent = np.concatenate(([0], (probabilities < SILENCE_PROBABILITY).astype(np.int8), [0]))
+    edges = np.flatnonzero(np.diff(silent))
+    best = None
+    for first, last in zip(edges[::2], edges[1::2]):
+        start, end = int(first) * VAD_WINDOW, min(int(last) * VAD_WINDOW, length)
+        if end - start < MIN_PAUSE_SAMPLES or end <= minimum:
+            continue
+        point = min(max(target, start, minimum), end)
+        # Prefer the closest pause, with a bonus for longer ones (sentence ends).
+        score = (abs(point - target) - 2 * min(end - start, 3 * SAMPLE_RATE // 2)) / SAMPLE_RATE
+        if best is None or score < best[0]:
+            best = (score, start, end, point)
+    if best is None:
+        return quietest_point(audio, max(minimum, target - 10 * SAMPLE_RATE), length)
+    _, start, end, point = best
+    return quietest_point(audio, max(start, point - SAMPLE_RATE), min(end, point + SAMPLE_RATE))
+
+
+def upload_digest(upload: UploadFile, *fields) -> str:
+    digest = hashlib.sha256(json.dumps(fields).encode())
+    upload.file.seek(0)
+    for block in iter(lambda: upload.file.read(1024 * 1024), b""):
+        digest.update(block)
+    upload.file.seek(0)
+    return digest.hexdigest()
+
+
+def cached_result(key: str):
+    with results_lock:
+        if key in results:
+            results.move_to_end(key)
+            return results[key]
+    return None
+
+
+def remember_result(key: str, result: dict):
+    with results_lock:
+        results[key] = result
+        results.move_to_end(key)
+        while len(results) > RESULT_CACHE_SIZE:
+            results.popitem(last=False)
+
+
+@app.post("/api/segment")
+def transcribe_piece(
+    request: Request,
+    file: UploadFile,
+    kind: Annotated[str, Form()] = "auto",
+    skip: Annotated[float, Form(ge=0, le=10)] = 0.0,
+    target: Annotated[float | None, Form(ge=1, le=MAX_PIECE_SECONDS)] = None,
+    prompt: Annotated[str, Form(max_length=2000)] = "",
+):
+    """Transcribe one short piece of a recording.
+
+    Without `target` the whole piece is transcribed. With `target` (seconds)
+    the transcription stops at a pause near that point and `consumed` tells the
+    browser where the next piece starts. Each request is independent, so a
+    dropped connection only costs this piece.
+    """
+    diagnostics = request.state.diagnostics
+    diagnostics.log("upload_received", file_bytes=file.size, audio_format=kind if kind in PIECE_FORMATS else "unknown",
+                    final=target is None)
+    if kind not in PIECE_FORMATS:
+        raise HTTPException(422, "Formato del segmento non supportato.")
+    if not file.size:
+        raise HTTPException(422, "Il segmento audio è vuoto.")
+    if file.size > MAX_PIECE_BYTES:
+        raise HTTPException(413, "Il segmento supera il limite di 32 MiB.")
+
+    key = upload_digest(file, kind, skip, target, prompt)
+    if result := cached_result(key):
+        diagnostics.log("result_reused")
+        return result
+
     try:
-        for event in transcription_events(audio, diagnostics):
-            if "text" in event and not event["text"] and not allow_silence:
-                diagnostics.log("upload_rejected", reason="no_speech", level=logging.WARNING)
-                raise HTTPException(422, "Non è stato rilevato parlato in questo audio.")
-            yield event
-    except HTTPException:
-        raise
-    except (av.FFmpegError, InvalidAudio) as exc:
+        audio = decode_piece(file.file, PIECE_FORMATS[kind], skip)
+    except PieceTooLong as exc:
+        diagnostics.log("upload_rejected", reason="piece_too_long", level=logging.WARNING)
+        raise HTTPException(413, "Il segmento è troppo lungo.") from exc
+    except (av.FFmpegError, InvalidAudio, UnicodeDecodeError) as exc:
         diagnostics.error(exc)
         raise HTTPException(422, "Il file non contiene una traccia audio leggibile.") from exc
-    except MemoryError as exc:
-        diagnostics.error(exc)
-        raise HTTPException(503, "Memoria insufficiente durante la trascrizione.") from exc
-    except Exception as exc:
-        diagnostics.error(exc)
-        raise HTTPException(500, "Errore interno durante la trascrizione.") from exc
+    finally:
+        file.file.close()
+    diagnostics.log("audio_decoded", audio_seconds=round(len(audio) / SAMPLE_RATE, 3))
+
+    diagnostics.log("model_lock_wait")
+    with model_lock:
+        diagnostics.log("model_lock_acquired")
+        # A retry can arrive while the first attempt is still running.
+        if result := cached_result(key):
+            diagnostics.log("result_reused")
+            return result
+        started = monotonic()
+        cut = len(audio) if target is None else choose_cut(audio, round(target * SAMPLE_RATE))
+        phrases = []
+        if cut:
+            model = get_model()
+            diagnostics.log("segment_started", audio_seconds=round(cut / SAMPLE_RATE, 3))
+            segments, _ = model.transcribe(
+                audio[:cut], language="it", task="transcribe", vad_filter=True,
+                initial_prompt=prompt.strip() or None,
+            )
+            phrases = [phrase for segment in segments if (phrase := segment.text.strip())]
+        processing_ms = round((monotonic() - started) * 1000)
+        diagnostics.log("segment_finished", audio_seconds=round(cut / SAMPLE_RATE, 3),
+                        processing_ms=processing_ms, speech_detected=bool(phrases))
+        result = {
+            "text": "\n".join(phrases),
+            "consumed": cut / SAMPLE_RATE,
+            "processing_ms": processing_ms,
+        }
+        remember_result(key, result)
+    return result
 
 
-def stream_transcription(events):
-    try:
-        with closing(events):
-            for event in events:
-                yield json.dumps(event) + "\n"
-    except HTTPException as exc:
-        yield json.dumps({"error": exc.detail, "status": exc.status_code}) + "\n"
+def compact_audio(source: BinaryIO) -> tuple[bytes, float]:
+    """Re-encode any readable audio as small mono AAC that the browser can split."""
+    output = BytesIO()
+    samples = 0
+    resampler = av.AudioResampler(format="fltp", layout="mono", rate=SAMPLE_RATE)
+    with av.open(source, mode="r", metadata_errors="ignore") as container, \
+            av.open(output, mode="w", format="adts") as target:
+        stream = target.add_stream("aac", rate=SAMPLE_RATE, layout="mono")
+        stream.bit_rate = CONVERTED_BIT_RATE
+        for frame in decoded_frames(container):
+            frame.pts = None
+            for converted in resampler.resample(frame):
+                samples += converted.samples
+                target.mux(stream.encode(converted))
+        for converted in resampler.resample(None):
+            samples += converted.samples
+            target.mux(stream.encode(converted))
+        target.mux(stream.encode(None))
+    if not samples:
+        raise InvalidAudio("no_samples")
+    return output.getvalue(), samples / SAMPLE_RATE
 
 
-@app.post("/api/transcribe")
-def transcribe(request: Request, file: UploadFile, allow_silence: bool = False, stream: bool = False):
+@app.post("/api/convert")
+def convert(request: Request, file: UploadFile):
     diagnostics = request.state.diagnostics
     extension = Path(file.filename or "").suffix.lower()
     supported = extension in AUDIO_EXTENSIONS
     diagnostics.log("upload_received", file_bytes=file.size, audio_format=extension if supported else "unknown")
     if not supported:
-        diagnostics.log("upload_rejected", reason="unsupported_format", level=logging.WARNING)
         raise HTTPException(415, "Formato audio non supportato.")
     if not file.size:
-        diagnostics.log("upload_rejected", reason="empty_file", level=logging.WARNING)
         raise HTTPException(422, "Il file audio è vuoto.")
     if file.size > MAX_AUDIO_BYTES:
-        diagnostics.log("upload_rejected", reason="file_too_large", level=logging.WARNING)
         raise HTTPException(413, "La richiesta supera il limite di 250 MiB.")
-    events = checked_transcription(file.file, diagnostics, allow_silence)
-    if stream:
-        return StreamingResponse(
-            stream_transcription(events),
-            media_type="application/x-ndjson",
-            headers={"Cache-Control": "no-store"},
-        )
-    with closing(events):
-        for event in events:
-            if "text" in event:
-                return event
+    try:
+        data, seconds = compact_audio(file.file)
+    except (av.FFmpegError, InvalidAudio, UnicodeDecodeError) as exc:
+        diagnostics.error(exc)
+        raise HTTPException(422, "Il file non contiene una traccia audio leggibile.") from exc
+    except MemoryError as exc:
+        diagnostics.error(exc)
+        raise HTTPException(503, "Memoria insufficiente durante la conversione.") from exc
+    finally:
+        file.file.close()
+    diagnostics.log("audio_converted", audio_seconds=round(seconds, 3), output_bytes=len(data))
+    # Streamed, so the response is not subject to a buffered response size limit.
+    chunks = (data[start:start + 1024 * 1024] for start in range(0, len(data), 1024 * 1024))
+    return StreamingResponse(chunks, media_type="audio/aac", headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/transcribe")
+async def outdated_client(request: Request):
+    # Pages opened before the update still call the old endpoint. Read the
+    # upload first so the browser receives the answer instead of a reset.
+    async for _ in request.stream():
+        pass
+    raise HTTPException(410, "Nota è stata aggiornata: ricarica la pagina e premi di nuovo «Trascrivi e scarica».")
 
 
 def transcript_paragraphs(text: str) -> Iterator[str]:

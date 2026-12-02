@@ -1,3 +1,5 @@
+import { openSource, UnsupportedMedia } from './media.js';
+
 const files = document.querySelector('#files');
 const drop = document.querySelector('#drop');
 const queue = document.querySelector('#queue');
@@ -16,11 +18,89 @@ const formats = Array.from(document.querySelectorAll('[name="format"]'));
 const recordings = [];
 const MAX_UPLOAD_BYTES = 250 * 1024 * 1024;
 const SAMPLE_RATE = 16_000;
-// Keep each browser-generated WAV below the HTTP/1 request size limit.
-const CHUNK_SECONDS = 5 * 60;
-const CHUNK_SAMPLES = CHUNK_SECONDS * SAMPLE_RATE;
+// Each request carries about two minutes of audio, so it ends in about a
+// minute even on a small server and a dropped connection costs little.
+const SEGMENT_SECONDS = 120;
+const LOOKAHEAD_SECONDS = 20;
+const MIN_SEGMENT_SECONDS = 30;
+// Below the 32 MiB request limit of HTTP/1 on Cloud Run.
+const MAX_PIECE_BYTES = 24 * 1024 * 1024;
+const MAX_ATTEMPTS = 8;
+const PIECE_TIMEOUT_MS = 8 * 60_000;
+const CONVERT_TIMEOUT_MS = 20 * 60_000;
+const EXPORT_TIMEOUT_MS = 2 * 60_000;
+const PROMPT_CHARACTERS = 400;
+const RETRY_STATUSES = new Set([408, 425, 429, 500, 502, 503]);
+const STORAGE_PREFIX = 'nota:progress:';
+const STORAGE_DAYS = 14;
+const UNREADABLE_FILE = 'Il browser non riesce più a leggere questo file. Rimuovilo e aggiungilo di nuovo: '
+  + 'la trascrizione riprenderà da dove si è fermata.';
 let running = false;
 let lastDocument;
+let wakeLock;
+let wakeLockPending = false;
+let visibilityChanges = 0;
+let interruptPause = () => {};
+
+// ---------- Progress kept in the browser ----------
+
+function storageKey(file) {
+  return STORAGE_PREFIX + JSON.stringify([file.name, file.size, file.lastModified]);
+}
+
+function saveProgress(recording) {
+  const { job } = recording;
+  const value = recording.text !== undefined
+    ? { text: recording.text, saved: Date.now() }
+    : { position: job.position, parts: job.parts, duration: job.source?.duration, saved: Date.now() };
+  try {
+    localStorage.setItem(storageKey(recording.file), JSON.stringify(value));
+  } catch {
+    // Storage full or disabled: progress is kept in this tab only.
+  }
+}
+
+function loadProgress(file) {
+  try {
+    const value = JSON.parse(localStorage.getItem(storageKey(file)));
+    if (typeof value?.text === 'string' && value.text) return { text: value.text };
+    if (Number.isFinite(value?.position) && value.position > 0 && Array.isArray(value.parts)
+      && value.parts.every(part => typeof part === 'string')) {
+      return { position: value.position, parts: value.parts, duration: value.duration };
+    }
+  } catch {
+    // Unreadable entry: start again.
+  }
+  return undefined;
+}
+
+function forgetProgress(file) {
+  try {
+    localStorage.removeItem(storageKey(file));
+  } catch {
+    // Nothing to clean.
+  }
+}
+
+function pruneProgress() {
+  try {
+    const oldest = Date.now() - STORAGE_DAYS * 86_400_000;
+    for (let i = localStorage.length - 1; i >= 0; i--) {
+      const key = localStorage.key(i);
+      if (key?.startsWith(STORAGE_PREFIX) && !(JSON.parse(localStorage.getItem(key))?.saved > oldest)) {
+        localStorage.removeItem(key);
+      }
+    }
+  } catch {
+    // Storage unavailable.
+  }
+}
+
+function percentOf(position, duration) {
+  return duration > 0 ? Math.min(99, Math.floor(100 * position / duration)) : 0;
+}
+
+// ---------- Interface ----------
 
 function clearResult() {
   lastDocument = undefined;
@@ -30,9 +110,20 @@ function clearResult() {
   error.textContent = '';
 }
 
+function hasProgress(recording) {
+  return recording.text !== undefined || recording.job?.parts.length > 0;
+}
+
 function render() {
   files.disabled = running;
   start.disabled = running || recordings.length === 0;
+  if (running) {
+    start.textContent = 'Trascrizione in corso…';
+  } else if (recordings.some(hasProgress) && recordings.some(recording => recording.text === undefined)) {
+    start.textContent = 'Riprendi la trascrizione';
+  } else {
+    start.textContent = 'Trascrivi e scarica';
+  }
   download.hidden = !lastDocument;
   if (lastDocument) {
     download.textContent = lastDocument.count === recordings.length
@@ -90,7 +181,16 @@ function addFiles(selection) {
     } else if (!file.size) {
       issues.push(file.name + ' · il file è vuoto.');
     } else {
-      recordings.push({ file, state: 'In attesa' });
+      const recording = { file, state: 'In attesa' };
+      const stored = loadProgress(file);
+      if (stored?.text) {
+        recording.text = stored.text;
+        recording.state = 'Trascritto';
+      } else if (stored) {
+        recording.job = { position: stored.position, parts: stored.parts, segmentSeconds: SEGMENT_SECONDS };
+        recording.state = `Da riprendere · ${percentOf(stored.position, stored.duration)}%`;
+      }
+      recordings.push(recording);
       added = true;
     }
   }
@@ -118,53 +218,6 @@ formats.forEach(input => input.addEventListener('change', () => {
   render();
 }));
 
-function requestFailure(message, reference, status, interrupted = false) {
-  const failure = new Error(`${message} Riferimento: ${reference}.`);
-  failure.status = status;
-  failure.interrupted = interrupted;
-  return failure;
-}
-
-async function post(url, options, expectedType) {
-  const reference = Array.from(crypto.getRandomValues(new Uint8Array(16)),
-    byte => byte.toString(16).padStart(2, '0')).join('');
-  const headers = { ...options.headers, 'X-Nota-Request-Id': reference };
-  let response;
-  try {
-    response = await fetch(url, { method: 'POST', ...options, headers });
-  } catch {
-    throw requestFailure('Connessione interrotta o sessione scaduta. Verifica la connessione e l’accesso a Nota.', reference, undefined, true);
-  }
-
-  const responseReference = response.headers.get('X-Nota-Request-Id');
-  const id = /^[a-f0-9]{32}$/.test(responseReference ?? '') ? responseReference : reference;
-  if (!response.ok) {
-    const body = await response.json().catch(() => ({}));
-    let message = 'Richiesta non riuscita. Riprova.';
-    if (response.status === 504) {
-      message = 'Il server ha superato il tempo massimo per questa richiesta.';
-    } else if (response.status === 401 || response.status === 403) {
-      message = 'Accesso non autorizzato o sessione scaduta. Riapri Nota in un’altra scheda e accedi.';
-    } else if (typeof body?.detail === 'string') {
-      message = body.detail;
-    } else if (response.status === 503) {
-      message = 'Il servizio è temporaneamente indisponibile.';
-    }
-    throw requestFailure(`HTTP ${response.status} · ${message}`, id, response.status);
-  }
-  if (!response.headers.get('Content-Type')?.startsWith(expectedType)) {
-    throw requestFailure('Risposta inattesa. Verifica che la sessione Google di Nota sia ancora attiva.', id, response.status);
-  }
-  return response;
-}
-
-const phaseLabels = {
-  waiting: 'In attesa del modello',
-  decoding: 'Lettura audio',
-  model: 'Preparazione del modello',
-  transcribing: 'Trascrizione in corso',
-};
-
 function updateAudioProgress(label, percent) {
   audioProgress.hidden = false;
   audioProgressLabel.textContent = Number.isFinite(percent) ? `${label} · ${percent}%` : label;
@@ -175,49 +228,140 @@ function updateAudioProgress(label, percent) {
   }
 }
 
-async function transcribe(file, allowSilence = false, onProgress) {
-  const data = new FormData();
-  data.append('file', file);
-  const url = '/api/transcribe?stream=true' + (allowSilence ? '&allow_silence=true' : '');
-  onProgress('Caricamento audio');
-  const response = await post(url, { body: data }, 'application/x-ndjson');
-  const id = response.headers.get('X-Nota-Request-Id') ?? 'non disponibile';
-  if (!response.body) throw requestFailure('Il server non ha inviato la trascrizione.', id, undefined, true);
+// ---------- Staying alive on phones ----------
 
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = '';
-  let percent;
+async function keepScreenOn() {
+  if (!running || wakeLock || wakeLockPending || document.visibilityState !== 'visible' || !navigator.wakeLock) return;
+  wakeLockPending = true;
   try {
-    let done;
-    do {
-      const result = await reader.read();
-      done = result.done;
-      buffer += decoder.decode(result.value, { stream: !done });
-      const lines = buffer.split('\n');
-      buffer = done ? '' : lines.pop();
-      for (const line of lines) {
-        if (!line.trim()) continue;
-        const event = JSON.parse(line);
-        if (typeof event.error === 'string') {
-          throw requestFailure(`HTTP ${event.status} · ${event.error}`, id, event.status);
-        }
-        if (typeof event.text === 'string') return event.text;
-        if (phaseLabels[event.phase]) {
-          if (Number.isFinite(event.percent)) percent = event.percent;
-          onProgress(phaseLabels[event.phase], percent);
-        }
-      }
-    } while (!done);
-  } catch (failure) {
-    if (failure.status) throw failure;
-    throw requestFailure('La risposta in streaming si è interrotta.', id, undefined, true);
+    const lock = await navigator.wakeLock.request('screen');
+    if (running) {
+      wakeLock = lock;
+      lock.addEventListener('release', () => {
+        if (wakeLock === lock) wakeLock = undefined;
+      });
+    } else {
+      lock.release().catch(() => {});
+    }
+  } catch {
+    // Not allowed (battery saver, unsupported browser): the work continues anyway.
   } finally {
-    void reader.cancel().catch(() => {});
-    reader.releaseLock();
+    wakeLockPending = false;
   }
-  throw requestFailure('La risposta si è chiusa prima di consegnare la trascrizione.', id, undefined, true);
 }
+
+function allowScreenOff() {
+  const lock = wakeLock;
+  wakeLock = undefined;
+  lock?.release().catch(() => {});
+}
+
+document.addEventListener('visibilitychange', () => {
+  visibilityChanges++;
+  if (document.visibilityState === 'visible') {
+    keepScreenOn();
+    interruptPause();
+  }
+});
+window.addEventListener('online', () => interruptPause());
+window.addEventListener('beforeunload', event => {
+  if (running) event.preventDefault();
+});
+
+function pause(milliseconds) {
+  return new Promise(resolve => {
+    const timer = setTimeout(finish, milliseconds);
+    function finish() {
+      clearTimeout(timer);
+      interruptPause = () => {};
+      resolve();
+    }
+    interruptPause = finish;
+  });
+}
+
+// ---------- Requests ----------
+
+function requestFailure(message, reference, { status, retry = false } = {}) {
+  const failure = new Error(`${message} Riferimento: ${reference}.`);
+  failure.status = status;
+  failure.retry = retry;
+  return failure;
+}
+
+async function post(url, options, expectedType, read, timeout) {
+  const reference = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+    byte => byte.toString(16).padStart(2, '0')).join('');
+  const headers = { ...options.headers, 'X-Nota-Request-Id': reference };
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeout);
+  try {
+    let response;
+    try {
+      response = await fetch(url, { method: 'POST', ...options, headers, signal: controller.signal });
+    } catch {
+      throw requestFailure('Connessione interrotta o accesso scaduto.', reference, { retry: true });
+    }
+
+    const responseReference = response.headers.get('X-Nota-Request-Id');
+    const id = /^[a-f0-9]{32}$/.test(responseReference ?? '') ? responseReference : reference;
+    if (!response.ok) {
+      const body = await response.json().catch(() => ({}));
+      let message = 'Richiesta non riuscita.';
+      if (response.status === 504) {
+        message = 'Il server ha superato il tempo massimo per questa richiesta.';
+      } else if (response.status === 401 || response.status === 403) {
+        message = 'Accesso non autorizzato o sessione scaduta. Ricarica la pagina e accedi di nuovo.';
+      } else if (typeof body?.detail === 'string') {
+        message = body.detail;
+      } else if (response.status === 503 || response.status === 429) {
+        message = 'Il servizio è temporaneamente occupato o non disponibile.';
+      }
+      throw requestFailure(`HTTP ${response.status} · ${message}`, id,
+        { status: response.status, retry: RETRY_STATUSES.has(response.status) });
+    }
+    if (!response.headers.get('Content-Type')?.startsWith(expectedType)) {
+      throw requestFailure('Risposta inattesa. Ricarica la pagina e verifica di avere ancora accesso a Nota.', id,
+        { status: response.status });
+    }
+    try {
+      return { data: await read(response), id };
+    } catch {
+      throw requestFailure('Connessione interrotta durante la risposta.', id, { retry: true });
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Retries temporary failures. Failures while the page is hidden or offline
+// (phone locked, another app in front) do not count towards the limit.
+async function withRetries(task, report) {
+  let attempts = 0;
+  let failures = 0;
+  for (;;) {
+    while (navigator.onLine === false) {
+      report('Connessione assente · riprendo appena torna');
+      await pause(30_000);
+    }
+    const changes = visibilityChanges;
+    try {
+      return await task();
+    } catch (failure) {
+      if (!failure.retry) throw failure;
+      attempts++;
+      if (changes === visibilityChanges && document.visibilityState === 'visible' && navigator.onLine !== false) {
+        failures++;
+      }
+      if (failures >= MAX_ATTEMPTS) throw failure;
+      const seconds = Math.min(30, 2 ** attempts);
+      report(`Connessione interrotta · nuovo tentativo tra ${seconds} s`);
+      await pause(seconds * 1000);
+    }
+  }
+}
+
+// ---------- Audio sources ----------
 
 function audioDuration(file) {
   return new Promise(resolve => {
@@ -241,21 +385,16 @@ function audioDuration(file) {
   });
 }
 
-async function transcribePart(file) {
-  const data = new FormData();
-  data.append('file', file);
-  const response = await post('/api/transcribe?allow_silence=true', { body: data }, 'application/json');
-  const id = response.headers.get('X-Nota-Request-Id') ?? 'non disponibile';
-  try {
-    const result = await response.json();
-    if (typeof result.text !== 'string') throw new TypeError();
-    return result.text;
-  } catch {
-    throw requestFailure('La risposta del segmento si è interrotta. Riprova per riprendere da qui.', id);
-  }
+function wholeFile(file, duration) {
+  return {
+    kind: 'auto',
+    duration,
+    bytesPerSecond: 0,
+    piece: async () => ({ blob: file, kind: 'auto', skip: 0, end: duration, final: true }),
+  };
 }
 
-function encodeWavPart(audio, startSample, endSample) {
+function encodeWav(audio, startSample, endSample) {
   const length = endSample - startSample;
   const buffer = new ArrayBuffer(44 + length * 2);
   const view = new DataView(buffer);
@@ -267,8 +406,8 @@ function encodeWavPart(audio, startSample, endSample) {
   view.setUint32(16, 16, true);
   view.setUint16(20, 1, true);
   view.setUint16(22, 1, true);
-  view.setUint32(24, SAMPLE_RATE, true);
-  view.setUint32(28, SAMPLE_RATE * 2, true);
+  view.setUint32(24, audio.sampleRate, true);
+  view.setUint32(28, audio.sampleRate * 2, true);
   view.setUint16(32, 2, true);
   view.setUint16(34, 16, true);
   view.setUint32(36, 0x64617461); // data
@@ -282,62 +421,167 @@ function encodeWavPart(audio, startSample, endSample) {
     const value = Math.max(-1, Math.min(1, sum / channels.length));
     view.setInt16(44 + sample * 2, value * 32767, true);
   }
-  return new File([buffer], 'parte.wav', { type: 'audio/wav' });
+  return new Blob([buffer], { type: 'audio/wav' });
 }
 
-async function transcribeRecording(recording) {
-  let initialFailure;
-  if (!recording.parts && recording.file.size <= MAX_UPLOAD_BYTES) {
-    updateAudioProgress('Verifica della durata');
-    const duration = await audioDuration(recording.file);
-    if (duration === undefined || duration <= CHUNK_SECONDS) {
-      try {
-        return await transcribe(recording.file, false, updateAudioProgress);
-      } catch (failure) {
-        if (!failure.interrupted && ![413, 502, 503, 504].includes(failure.status)) throw failure;
-        initialFailure = failure;
-      }
+async function decodeInBrowser(file) {
+  const context = new OfflineAudioContext(1, 1, SAMPLE_RATE);
+  const audio = await context.decodeAudioData(await file.arrayBuffer());
+  return {
+    kind: 'wav',
+    duration: audio.duration,
+    bytesPerSecond: 2 * audio.sampleRate,
+    async piece(start, length) {
+      const from = Math.min(audio.length - 1, Math.floor(start * audio.sampleRate));
+      const to = Math.min(audio.length, Math.max(from + 1, Math.ceil((start + length) * audio.sampleRate)));
+      return {
+        blob: encodeWav(audio, from, to),
+        kind: 'wav',
+        skip: Math.max(0, start - from / audio.sampleRate),
+        end: to / audio.sampleRate,
+        final: to >= audio.length,
+      };
+    },
+  };
+}
+
+// For formats the browser cannot split (OGG, OPUS, FLAC, WebM…): the server
+// sends back a compact AAC copy that can be split like any other file.
+async function convertedSource(recording, report) {
+  let conversionFailure;
+  if (recording.file.size <= MAX_UPLOAD_BYTES) {
+    report('Conversione del file sul server');
+    try {
+      const { data } = await withRetries(() => {
+        const body = new FormData();
+        body.append('file', recording.file);
+        return post('/api/convert', { body }, 'audio/aac', response => response.blob(), CONVERT_TIMEOUT_MS);
+      }, report);
+      const source = await openSource(new File([data], 'convertito.aac', { type: 'audio/aac' }));
+      return { ...source, fallback: true };
+    } catch (failure) {
+      if (failure.status === 401 || failure.status === 403) throw failure;
+      conversionFailure = failure;
     }
   }
-
-  recording.state = 'Suddivisione nel browser';
-  updateAudioProgress(recording.state);
-  render();
-  let audio;
+  report('Decodifica nel browser');
   try {
-    const decoder = new OfflineAudioContext(1, 1, SAMPLE_RATE);
-    audio = await decoder.decodeAudioData(await recording.file.arrayBuffer());
+    return { ...await decodeInBrowser(recording.file), fallback: true };
   } catch {
-    if (!initialFailure && !recording.parts && recording.file.size <= MAX_UPLOAD_BYTES) {
-      return transcribe(recording.file, false, updateAudioProgress);
-    }
-    if (initialFailure && initialFailure.status !== 413) throw initialFailure;
-    throw new Error('Il browser non riesce a suddividere questo file. Prova a convertirlo in MP3 o a ridurne le dimensioni.');
+    if (conversionFailure && conversionFailure.status !== 413) throw conversionFailure;
+    throw new Error('Questo formato non si può dividere in parti. Convertilo in M4A o MP3 e riprova.');
   }
+}
 
-  recording.parts ??= [];
-  const total = Math.ceil(audio.length / CHUNK_SAMPLES);
-  for (let part = recording.parts.length; part < total; part++) {
-    recording.state = `Trascrizione parte ${part + 1} di ${total}`;
+// Phones can revoke access to a picked file, for example after hours in the background.
+function unreadableFile(failure) {
+  return failure?.name === 'NotReadableError' || failure?.name === 'NotFoundError';
+}
+
+async function openRecording(recording, report) {
+  try {
+    return await openSource(recording.file);
+  } catch (failure) {
+    if (unreadableFile(failure)) throw new Error(UNREADABLE_FILE);
+    if (!(failure instanceof UnsupportedMedia)) throw failure;
+  }
+  const duration = await audioDuration(recording.file);
+  if (duration !== undefined && duration <= SEGMENT_SECONDS + LOOKAHEAD_SECONDS
+    && recording.file.size <= MAX_PIECE_BYTES) {
+    return wholeFile(recording.file, duration);
+  }
+  return convertedSource(recording, report);
+}
+
+// ---------- Transcription ----------
+
+async function sendPiece(piece, target, prompt, extension) {
+  const body = new FormData();
+  body.append('kind', piece.kind);
+  body.append('skip', String(piece.skip));
+  if (target !== undefined) body.append('target', String(target));
+  if (prompt) body.append('prompt', prompt);
+  body.append('file', piece.blob, `parte.${piece.kind === 'auto' ? extension : piece.kind}`);
+  const { data, id } = await post('/api/segment', { body }, 'application/json',
+    response => response.json(), PIECE_TIMEOUT_MS);
+  if (typeof data?.text !== 'string' || !Number.isFinite(data.consumed)) {
+    throw requestFailure('Risposta del server non valida.', id, { retry: true });
+  }
+  return data;
+}
+
+function promptFor(job) {
+  // The end of the previous piece keeps punctuation and terms consistent.
+  return job.parts.join(' ').replace(/\s+/g, ' ').trim().slice(-PROMPT_CHARACTERS);
+}
+
+async function transcribeRecording(recording, report) {
+  const job = recording.job ??= { position: 0, parts: [], segmentSeconds: SEGMENT_SECONDS };
+  if (!job.source) {
+    recording.state = 'Preparazione';
     render();
-    const startSample = part * CHUNK_SAMPLES;
-    const endSample = Math.min(startSample + CHUNK_SAMPLES, audio.length);
-    const file = encodeWavPart(audio, startSample, endSample);
-    const partLabel = `Parte ${part + 1} di ${total}`;
-    updateAudioProgress(`${partLabel} · Caricamento e trascrizione`, Math.floor(100 * startSample / audio.length));
-    recording.parts.push(await transcribePart(file));
-    updateAudioProgress(`${partLabel} · Completata`, Math.floor(100 * endSample / audio.length));
+    report('Lettura del file');
+    job.source = await openRecording(recording, report);
+    if (job.source.kind === 'auto') {
+      job.position = 0;
+      job.parts = [];
+    }
+  }
+  const extension = recording.file.name.split('.').pop().toLowerCase();
+
+  for (;;) {
+    const { source } = job;
+    const span = Math.min(job.segmentSeconds + LOOKAHEAD_SECONDS, MAX_PIECE_BYTES / (source.bytesPerSecond || 1));
+    const target = span * job.segmentSeconds / (job.segmentSeconds + LOOKAHEAD_SECONDS);
+    let piece;
+    try {
+      piece = await source.piece(job.position, span);
+      // Read the bytes once: retries reuse them without touching the file again.
+      piece.blob = new Blob([await piece.blob.arrayBuffer()]);
+    } catch (failure) {
+      throw unreadableFile(failure) ? new Error(UNREADABLE_FILE) : failure;
+    }
+    const total = Math.max(source.duration, piece.end);
+    const percent = percentOf(job.position, total);
+    recording.state = `In corso · ${percent}%`;
+    render();
+    report('Trascrizione in corso', percent);
+
+    let result;
+    try {
+      result = await withRetries(
+        () => sendPiece(piece, piece.final ? undefined : target, promptFor(job), extension),
+        message => report(message, percent),
+      );
+    } catch (failure) {
+      if ([413, 504].includes(failure.status) && job.segmentSeconds > MIN_SEGMENT_SECONDS) {
+        // The server needs shorter pieces: halve them and go on.
+        job.segmentSeconds = Math.max(MIN_SEGMENT_SECONDS, job.segmentSeconds / 2);
+        continue;
+      }
+      if (failure.status === 422 && source.kind !== 'auto' && !source.fallback) {
+        // The split pieces of this file are not readable: let the server convert it.
+        job.source = await convertedSource(recording, report);
+        continue;
+      }
+      throw failure;
+    }
+
+    job.parts.push(result.text);
+    if (piece.final) break;
+    const remaining = piece.end - job.position;
+    job.position += result.consumed > 0.5 ? Math.min(result.consumed, remaining) : remaining;
+    saveProgress(recording);
   }
 
-  const text = recording.parts.filter(Boolean).join('\n');
-  delete recording.parts;
+  const text = job.parts.filter(Boolean).join('\n');
   if (!text) throw new Error('Non è stato rilevato parlato in questo audio.');
   return text;
 }
 
 async function prepareDocument(format, count) {
   if (lastDocument?.format === format && lastDocument.count === count) return;
-  const response = await post('/api/export', {
+  const { data } = await withRetries(() => post('/api/export', {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       format,
@@ -345,8 +589,9 @@ async function prepareDocument(format, count) {
     }),
   }, format === 'pdf'
     ? 'application/pdf'
-    : 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
-  lastDocument = { blob: await response.blob(), format, count };
+    : 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  response => response.blob(), EXPORT_TIMEOUT_MS), message => { status.textContent = message; });
+  lastDocument = { blob: data, format, count };
 }
 
 function saveDocument() {
@@ -366,6 +611,8 @@ form.addEventListener('submit', async event => {
   const format = new FormData(form).get('format');
   error.textContent = '';
   running = true;
+  keepScreenOn();
+  render();
   progress.hidden = false;
   bar.max = recordings.length;
   bar.value = 0;
@@ -373,13 +620,13 @@ form.addEventListener('submit', async event => {
   let active;
   try {
     for (const [index, recording] of recordings.entries()) {
-      if (!recording.text) {
+      if (recording.text === undefined) {
         active = recording;
-        recording.state = 'Trascrizione in corso';
-        status.textContent = `Elaborazione audio ${index + 1} di ${recordings.length}. Tieni aperta questa scheda.`;
-        render();
-        recording.text = await transcribeRecording(recording);
+        status.textContent = `Elaborazione audio ${index + 1} di ${recordings.length}. `
+          + 'Tieni aperta questa scheda: se la connessione cade, Nota riprende da sola.';
+        recording.text = await transcribeRecording(recording, updateAudioProgress);
         recording.state = 'Trascritto';
+        saveProgress(recording);
         updateAudioProgress('Audio trascritto', 100);
         active = undefined;
       }
@@ -395,16 +642,24 @@ form.addEventListener('submit', async event => {
       render();
     }
     saveDocument();
+    recordings.forEach(recording => forgetProgress(recording.file));
     status.textContent = 'Documento pronto · ' + recordings.length + (recordings.length === 1 ? ' audio trascritto.' : ' audio trascritti.');
   } catch (failure) {
+    let resume = '';
     if (active) {
-      active.state = 'Da riprovare';
+      const done = active.job?.source ? percentOf(active.job.position, active.job.source.duration) : 0;
+      active.state = done ? `Da riprendere · ${done}%` : 'Da riprovare';
+      if (done) resume = ` Il lavoro fatto è salvato: premi «Riprendi la trascrizione» per continuare dal ${done}%.`;
       audioProgress.hidden = true;
     }
-    error.textContent = (active ? active.file.name + ' · ' : '') + failure.message;
+    error.textContent = (active ? active.file.name + ' · ' : '') + failure.message + resume;
     status.textContent = '';
   } finally {
     running = false;
+    allowScreenOff();
     render();
   }
 });
+
+pruneProgress();
+render();
